@@ -7,19 +7,18 @@ Un solo archivo, solo biblioteca estándar de Python 3.8 o más nuevo.
 Qué hace, en orden (investigacion/06-protocolo-de-maquinas.md):
   1. mide el hardware REAL de la máquina donde corre (nunca inventa un dato),
   2. se registra en el panel (POST /api/maquina/registro) con el secreto del ticket,
-  3. pide tareas de UNA sola orden (oficios construir, probar y empaquetar-publicar),
-  4. las ejecuta (tipos: 'humo' y 'comando-repo'; nunca un shell arbitrario),
+  3. pide tareas de UNA sola orden (oficio 'forja': compilar, probar y publicar),
+  4. las ejecuta (prueba de humo y 'comando-repo'; nunca un shell arbitrario),
   5. manda latidos cada 20 s con la medición de cpu, ram y disco,
   6. entrega el resultado y cierra. NUNCA se queda esperando más trabajo.
 
 Entorno que lee (todo opcional salvo PANEL_URL y la credencial):
   PANEL_URL            https://<panel>.workers.dev
-  PANEL_ORDER_ID       la orden de esta ejecución (también acepta --orden)
-  PANEL_TICKET         tk_<id>.<secreto>  (o PANEL_TICKETS separados por coma + PANEL_INDICE)
-  PANEL_ENROLAR        llave de enrolamiento (secreto del entorno de GitHub), alternativa al ticket
+  PANEL_ORDEN          la orden de esta ejecución (también acepta --orden y PANEL_ORDER_ID)
+  PANEL_TICKET         tk_<id>.<secreto>, de un solo uso
   PANEL_PROVEEDOR      github-actions | codespaces | kaggle | local-prueba
   PANEL_DURACION_MAX_S tope de duración si es menor que el del proveedor
-  PANEL_IDLE_S         segundos que espera una tarea antes de salir (por defecto 20)
+  PANEL_IDLE_S         segundos que espera una tarea antes de salir (por defecto, el del panel: 90)
   PANEL_REPO_DIR       carpeta del repo sobre la que corre 'comando-repo'
   PANEL_SPOOL_DIR      dónde guarda resultados pendientes de reenviar
 """
@@ -47,8 +46,10 @@ import urllib.request
 VERSION = "1.0.0"
 PROTOCOLO = 1
 
-# Oficios que este agente reclama. Nada más (decisión C2 de DECISIONES.md).
-OFICIOS_PERMITIDOS = ("construir", "probar", "empaquetar-publicar")
+# Oficio que concede el panel a GitHub en la fase 2 (nube/PROTOCOLO-MAQUINAS.md §6) y sus tipos.
+OFICIO_FORJA = "forja"
+OFICIOS_PERMITIDOS = (OFICIO_FORJA,)
+TIPOS_FORJA = ("compilar", "probar", "publicar")
 
 # Duración máxima por proveedor (segundos), ya con margen (06 sección 13).
 DURACION_PROVEEDOR_S = {
@@ -679,6 +680,8 @@ class Cliente:
                 if isinstance(datos, dict) and datos.get("hora_panel") is not None:
                     sesion.corregir(datos["hora_panel"])
                 continue
+            if codigo == 401 and cod == "oidc_invalido":
+                raise Fatal("401 oidc_invalido")
             if codigo == 401:
                 firmas_malas += 1
                 if firmas_malas >= 2:
@@ -818,13 +821,22 @@ def _matar(proc):
         pass
 
 
-def tarea_humo(tarea, hardware):
-    """Tarea de humo: mide y devuelve el hardware real de esta máquina."""
+def tarea_humo(tarea, hardware, esperar=None):
+    """Prueba de humo: espera `dormir_s` (los latidos siguen), mide y devuelve el hardware real."""
+    entrada = ((tarea.get("entrada") or {}).get("json")) or {}
+    try:
+        dormir_s = max(0.0, min(60.0, float(entrada.get("dormir_s") or 0)))
+    except (TypeError, ValueError):
+        dormir_s = 0.0
+    if esperar and dormir_s:
+        if esperar(dormir_s) == "cancelada":
+            return {"estado": "cancelada", "clase_error": None, "resumen": "Cancelada durante la espera", "datos": {}}
     return {"estado": "hecha", "clase_error": None,
             "resumen": "Humo correcto: %s hilos, %s MiB de RAM, %s MiB de disco libre"
                        % (hardware["cpu"]["nucleos_logicos"], hardware["ram"]["total_mb"],
                           hardware["disco"]["libre_mb"]),
-            "datos": {"tipo": "humo", "hardware": hardware}}
+            "datos": {"tipo": "humo", "trabajo": entrada.get("trabajo"), "hardware": hardware,
+                      "python": platform.python_version(), "dormido_s": dormir_s}}
 
 
 def tarea_comando_repo(tarea, raiz_repo, redactor):
@@ -846,15 +858,16 @@ def tarea_comando_repo(tarea, raiz_repo, redactor):
                       "duracion_s": round(time.time() - t0, 2), "salida_final": salida[-4000:]}}
 
 
-def ejecutar_tarea(tarea, hardware, raiz_repo, redactor):
-    """Despacha por tipo. Solo hay dos tipos; cualquier otro se rechaza sin ejecutar nada."""
-    tipo = (((tarea.get("entrada") or {}).get("json")) or {}).get("tipo")
-    if tipo == "humo":
-        return tarea_humo(tarea, hardware)
-    if tipo == "comando-repo":
+def ejecutar_tarea(tarea, hardware, raiz_repo, redactor, esperar=None):
+    """Despacha por contenido de la entrada. Solo hay dos clases; cualquier otra se rechaza sin ejecutar nada."""
+    entrada = ((tarea.get("entrada") or {}).get("json")) or {}
+    if entrada.get("prueba_humo"):
+        return tarea_humo(tarea, hardware, esperar)
+    if "comando" in entrada:
         return tarea_comando_repo(tarea, raiz_repo, redactor)
     return {"estado": "rechazada", "clase_error": "permanente",
-            "resumen": "Tipo de tarea desconocido: %s" % redactor.limpiar(str(tipo)), "datos": {}}
+            "resumen": "Entrada de tarea desconocida (tipo %s)" % redactor.limpiar(str(tarea.get("tipo"))),
+            "datos": {}}
 
 
 # --------------------------------------------------------------------------------------
@@ -864,7 +877,7 @@ def ejecutar_tarea(tarea, hardware, raiz_repo, redactor):
 class Agente:
     def __init__(self, cfg, dormir=time.sleep):
         self.cfg = cfg
-        self.redactor = Redactor([cfg.get("ticket"), cfg.get("enrolar")])
+        self.redactor = Redactor([cfg.get("ticket")])
         self.cliente = Cliente(cfg["panel_url"], dormir=dormir)
         self.dormir = dormir
         self.sesion = None
@@ -882,6 +895,11 @@ class Agente:
         self.ultimo_latido_ok = time.time()
         self._hilo_latido = None
         self._parar_latidos = threading.Event()
+        self.orden_id = None
+        self.pendientes_latido = []     # tareas que llegaron en la respuesta de un latido
+        self._cerrojo_tareas = threading.Lock()
+        self._vistas = set()            # (id_tarea, intento) ya aceptadas: un reclamo repetido no se ejecuta dos veces
+        self._proxima_s = None
 
     # --- salida mínima por stdout: el log de Actions es público ---
     def decir(self, texto):
@@ -892,7 +910,6 @@ class Agente:
         cfg = self.cfg
         proveedor = cfg["proveedor"]
         enmascarar(cfg.get("ticket"), proveedor)
-        enmascarar(cfg.get("enrolar"), proveedor)
         try:
             desfase, latencia, _ = self.cliente.ping()
         except Transitorio:
@@ -901,14 +918,13 @@ class Agente:
         hw = self.hardware
         cuerpo = {
             "v": PROTOCOLO,
-            "id_orden": cfg["order_id"],
             "agente": {"version": VERSION, "sha256": sha256_archivo(__file__),
                        "python": platform.python_version()},
             "proveedor": hw["proveedor"],
-            "hora": {"utc": int(time.time() + desfase), "desfase_ms": int(desfase * 1000), "zona": "UTC"},
+            "hora": {"utc": int(time.time() + desfase), "desfase_ms": int(desfase * 1000)},
             "so": hw["so"], "cpu": hw["cpu"], "ram": hw["ram"], "gpu": hw["gpu"], "disco": hw["disco"],
-            "red": {"saliente_ok": True, "dns_ok": True, "latencia_panel_ms": latencia, "internet_general": None},
-            "limites": hw["limites"],
+            "red": {"saliente_ok": True, "latencia_panel_ms": latencia},
+            "limites": {"duracion_max_s": hw["limites"]["duracion_max_s"]},
             "manifiesto": self.manifiesto(),
         }
         oidc = pedir_oidc(cfg["panel_url"]) if proveedor == "github-actions" else None
@@ -916,12 +932,7 @@ class Agente:
             enmascarar(oidc, proveedor)
             self.redactor.agregar(oidc)
             cuerpo["oidc"] = oidc
-        if cfg.get("ticket"):
-            id_cab = cfg["ticket"].split(".", 1)[0]
-            secreto = cfg["ticket"].split(".", 1)[1] if "." in cfg["ticket"] else cfg["ticket"]
-        else:
-            id_cab = "enrolar"
-            secreto = cfg["enrolar"]
+        id_cab, secreto = cfg["ticket"].split(".", 1)
         sesion_ticket = Sesion(id_cab, secreto, desfase_s=desfase)
         resp = self.cliente.llamar(sesion_ticket, "POST", "/api/maquina/registro", cuerpo, clave=secreto,
                                    id_cabecera=id_cab, seq=1)
@@ -932,6 +943,9 @@ class Agente:
         self.redactor.agregar(s["clave"])
         if resp.get("hora_panel") is not None:
             desfase = float(resp["hora_panel"]) - time.time()
+        self.orden_id = resp.get("orden_id")
+        if self.orden_id and self.orden_id != cfg["order_id"]:
+            raise Fatal("el ticket es de otra orden")
         self.sesion = Sesion(resp["id_maquina"], s["clave"], desfase_s=desfase)
         self.sesion.politica = resp.get("politica") or {}
         self.decir("registrada %s" % resp["id_maquina"])
@@ -940,25 +954,39 @@ class Agente:
         ram = (self.hardware or {}).get("ram", {})
         activo = ram.get("total_mb") is not None
         return {
-            "oficios": [{"oficio": o, "version": VERSION, "activo": activo, "motivo": "" if activo else "sin_dato_ram",
-                         "paralelas": 1} for o in OFICIOS_PERMITIDOS],
+            "oficios": [{"oficio": OFICIO_FORJA, "version": VERSION, "activo": activo,
+                         "tipos": list(TIPOS_FORJA), "paralelas": 1}],
             "max_tareas_paralelas": 1,
-            "autoproteccion": {"idle_salida_s": self.cfg["idle_s"], "sin_panel_max_s": 600},
+            "autoproteccion": {"ram_reserva_mb": 600, "disco_reserva_mb": 1024,
+                               "idle_salida_s": self.idle_s()},
         }
+
+    def idle_s(self):
+        if self.cfg.get("idle_s") is not None:
+            return self.cfg["idle_s"]
+        return min(90, int((self.sesion.politica if self.sesion else {}).get("idle_salida_s", 90)))
 
     # --- latidos ---
     def _bucle_latidos(self):
         while not self._parar_latidos.is_set():
-            intervalo = float(self.sesion.politica.get("intervalo_latido_s", 20))
-            if self._parar_latidos.wait(intervalo):
+            intervalo = self._proxima_s or float(self.sesion.politica.get("intervalo_latido_s", 20))
+            if self._parar_latidos.wait(min(45.0, intervalo)):
                 break
             self.latido()
 
+    def libre(self):
+        ram = medir_ram()
+        disco = medir_disco(self.cfg.get("repo_dir"))
+        return {"ram_mb": ram.get("libre_mb"), "disco_mb": disco.get("libre_mb"), "vram_mb": 0}
+
     def latido(self):
-        cuerpo = {"v": PROTOCOLO, "estado": self.estado["estado"], "id_tarea": self.estado["id_tarea"],
+        ocupada = self.estado["estado"] == "ocupada"
+        estado = "drenando" if self.drenando else self.estado["estado"]
+        cuerpo = {"v": PROTOCOLO, "estado": estado, "id_tarea": self.estado["id_tarea"],
                   "intento": self.estado["intento"], "progreso": self.estado["progreso"],
                   "metricas": self.medidor.medir(),
-                  "restante_s": max(0, int(self.cfg["duracion_max_s"] - (time.time() - self.t_inicio)))}
+                  "restante_s": max(0, int(self.cfg["duracion_max_s"] - (time.time() - self.t_inicio))),
+                  "libre": self.libre(), "paralelas_libres": 0 if (ocupada or self.drenando) else 1}
         try:
             resp = self.cliente.llamar(self.sesion, "POST", "/api/maquina/latido", cuerpo,
                                        verificar_respuesta=True, max_intentos=3)
@@ -970,7 +998,12 @@ class Agente:
         except (Transitorio, Rechazado):
             return None
         self.ultimo_latido_ok = time.time()
+        if resp.get("proxima_s"):
+            self._proxima_s = float(resp["proxima_s"])
         self.aplicar_ordenes(resp.get("ordenes") or [])
+        if resp.get("tarea"):
+            with self._cerrojo_tareas:
+                self.pendientes_latido.append(resp["tarea"])
         return resp
 
     def aplicar_ordenes(self, ordenes):
@@ -988,18 +1021,32 @@ class Agente:
                 self.motivo = "revocada"
                 self.cerrar.set()
                 self.cliente.cerrar.set()
-            elif nombre == "actualizar_politica":
-                self.sesion.politica.update(o.get("politica") or {})
 
     # --- bucle principal ---
     def pedir_tarea(self):
-        ram = medir_ram()
-        disco = medir_disco(self.cfg.get("repo_dir"))
-        cuerpo = {"v": PROTOCOLO, "id_orden": self.cfg["order_id"], "estado": "inactiva",
-                  "oficios": list(OFICIOS_PERMITIDOS),
-                  "libre": {"ram_mb": ram.get("libre_mb"), "disco_mb": disco.get("libre_mb"), "vram_mb": 0},
-                  "paralelas_libres": 1}
+        cuerpo = {"v": PROTOCOLO, "estado": "inactiva", "libre": self.libre(), "paralelas_libres": 1}
         return self.cliente.llamar(self.sesion, "POST", "/api/maquina/tarea", cuerpo, verificar_respuesta=True)
+
+    def aceptar(self, tarea):
+        """True la primera vez que se ve (id_tarea, intento). El panel devuelve la misma tarea si se repite el reclamo."""
+        clave = (tarea.get("id_tarea"), tarea.get("intento", 1))
+        with self._cerrojo_tareas:
+            if clave in self._vistas:
+                return False
+            self._vistas.add(clave)
+            return True
+
+    def siguiente_tarea(self):
+        with self._cerrojo_tareas:
+            traidas, self.pendientes_latido = self.pendientes_latido, []
+        for t in traidas:
+            if self.aceptar(t):
+                return t, 5
+        resp = self.pedir_tarea()
+        t = resp.get("tarea")
+        if t and self.aceptar(t):
+            return t, 5
+        return None, float(resp.get("reintentar_en_s") or 5)
 
     def ciclo(self):
         """Pide tareas de esta orden hasta que no haya más: entonces sale (nunca espera trabajo)."""
@@ -1012,17 +1059,24 @@ class Agente:
             if time.time() - self.ultimo_latido_ok > 600:
                 self.motivo = "sin_panel"
                 break
-            resp = self.pedir_tarea()
-            tarea = resp.get("tarea")
+            tarea, espera = self.siguiente_tarea()
             if tarea:
                 sin_trabajo_desde = time.time()
                 self.procesar(tarea)
                 continue
-            if time.time() - sin_trabajo_desde >= self.cfg["idle_s"]:
+            if time.time() - sin_trabajo_desde >= self.idle_s():
                 self.motivo = "sin_trabajo"
                 break
-            espera = min(5.0, float(resp.get("reintentar_en_s") or 5))
-            self.dormir(espera * (0.75 + 0.5 * random.random()))
+            self.dormir(min(5.0, espera) * (0.75 + 0.5 * random.random()))
+
+    def esperar(self, segundos):
+        """Espera troceada (los latidos siguen en su hilo). Devuelve 'cancelada' si el panel cancela la tarea."""
+        fin = time.time() + segundos
+        while time.time() < fin:
+            if self.cerrar.is_set() or self.estado["id_tarea"] in self.cancelar_tarea:
+                return "cancelada"
+            self.dormir(min(0.5, max(0.0, fin - time.time())))
+        return "ok"
 
     def procesar(self, tarea):
         id_tarea = tarea.get("id_tarea")
@@ -1032,18 +1086,22 @@ class Agente:
         self.decir("tarea %s iniciada" % id_tarea)
         t0 = time.time()
         orden_tarea = tarea.get("id_orden")
+        permitidos = (self.sesion.politica.get("oficios_permitidos") or list(OFICIOS_PERMITIDOS))
         if orden_tarea is not None and orden_tarea != self.cfg["order_id"]:
             res = {"estado": "rechazada_politica", "clase_error": "politica",
                    "resumen": "La tarea es de otra orden", "datos": {}}
-        elif tarea.get("oficio") not in OFICIOS_PERMITIDOS:
+        elif tarea.get("oficio") not in OFICIOS_PERMITIDOS or tarea.get("oficio") not in permitidos:
             res = {"estado": "rechazada_politica", "clase_error": "politica",
                    "resumen": "Oficio no permitido: %s" % self.redactor.limpiar(str(tarea.get("oficio"))),
                    "datos": {}}
+        elif tarea.get("tipo") not in TIPOS_FORJA:
+            res = {"estado": "rechazada_politica", "clase_error": "politica",
+                   "resumen": "Tipo no permitido: %s" % self.redactor.limpiar(str(tarea.get("tipo"))), "datos": {}}
         elif id_tarea in self.cancelar_tarea:
             res = {"estado": "cancelada", "clase_error": None, "resumen": "Cancelada por el panel", "datos": {}}
         else:
             try:
-                res = ejecutar_tarea(tarea, self.hardware, self.cfg["repo_dir"], self.redactor)
+                res = ejecutar_tarea(tarea, self.hardware, self.cfg["repo_dir"], self.redactor, self.esperar)
             except Exception as e:  # una tarea que explota no tumba al agente
                 res = {"estado": "fallida", "clase_error": "transitorio",
                        "resumen": self.redactor.limpiar("Error del agente: %s" % e), "datos": {}}
@@ -1055,9 +1113,7 @@ class Agente:
         self.estado.update({"estado": "inactiva", "id_tarea": None, "progreso": None})
         cuerpo = {"v": PROTOCOLO, "id_tarea": id_tarea, "intento": intento, "estado": res["estado"],
                   "clase_error": res.get("clase_error"), "resumen": res.get("resumen"), "datos": res.get("datos", {}),
-                  "artefactos": [], "encargos_creados": [], "continua_en": None, "checkpoint": None,
-                  "metricas": {"duracion_s": duracion, "cpu_s": None, "ram_pico_mb": None, "gpu_s": 0,
-                               "vram_pico_mb": 0}}
+                  "requisitos_reales": None, "metricas": {"duracion_s": duracion}}
         self.enviar_garantizado("resultado-%s-%s" % (id_tarea, intento), "/api/maquina/resultado", cuerpo)
         self.decir("tarea %s terminada: %s" % (id_tarea, res["estado"]))
 
@@ -1092,9 +1148,7 @@ class Agente:
     def cierre(self):
         self._parar_latidos.set()
         cuerpo = {"v": PROTOCOLO, "motivo": self.motivo, "codigo_salida": 1 if self.motivo == "error_fatal" else 0,
-                  "resumen": {"tareas_hechas": self.hechas, "tareas_fallidas": self.fallidas,
-                              "uso_s": int(time.time() - self.t_inicio), "gpu_s": 0},
-                  "logs_pendientes": 0}
+                  "resumen": {"tareas_hechas": self.hechas, "tareas_fallidas": self.fallidas}}
         if self.sesion and self.motivo not in ("revocada",):
             self.enviar_garantizado("cierre", "/api/maquina/cierre", cuerpo)
             self.reenviar_pendientes()
@@ -1158,28 +1212,24 @@ def pedir_oidc(panel_url, env=None, abrir=urllib.request.urlopen):
 def leer_config(argv=None, env=None):
     env = os.environ if env is None else env
     p = argparse.ArgumentParser(description="Agente de máquina de Panel Nube")
-    p.add_argument("--orden", default=env.get("PANEL_ORDER_ID"), help="id de la orden (PANEL_ORDER_ID)")
+    p.add_argument("--orden", default=env.get("PANEL_ORDEN") or env.get("PANEL_ORDER_ID"),
+                   help="id de la orden (PANEL_ORDEN)")
     p.add_argument("--panel", default=env.get("PANEL_URL"), help="URL del panel (PANEL_URL)")
     a = p.parse_args(argv)
     ticket = env.get("PANEL_TICKET")
-    if not ticket and env.get("PANEL_TICKETS"):
-        lista = [t.strip() for t in env["PANEL_TICKETS"].split(",") if t.strip()]
-        indice = _entero(env.get("PANEL_INDICE")) or 0
-        ticket = lista[indice] if 0 <= indice < len(lista) else None
     if not a.panel or not a.orden:
-        raise SystemExit("Falta PANEL_URL o PANEL_ORDER_ID")
-    if not ticket and not env.get("PANEL_ENROLAR"):
-        raise SystemExit("Falta la credencial: PANEL_TICKET o PANEL_ENROLAR")
-    if ticket and not re.match(r"^tk_[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)?$", ticket):
+        raise SystemExit("Falta PANEL_URL o PANEL_ORDEN")
+    if not ticket:
+        raise SystemExit("Falta la credencial: PANEL_TICKET")
+    if not re.match(r"^tk_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$", ticket):
         raise SystemExit("PANEL_TICKET no tiene el formato tk_<id>.<secreto>")
     proveedor = env.get("PANEL_PROVEEDOR") or detectar_proveedor(env)[0]
     duracion, _ = calcular_duracion_max(proveedor, env)
     idle = _entero(env.get("PANEL_IDLE_S"))
-    idle = 20 if idle is None else idle
     repo = env.get("PANEL_REPO_DIR") or env.get("GITHUB_WORKSPACE") or os.getcwd()
-    return {"panel_url": a.panel, "order_id": a.orden, "ticket": ticket, "enrolar": env.get("PANEL_ENROLAR"),
+    return {"panel_url": a.panel, "order_id": a.orden, "ticket": ticket,
             "proveedor": proveedor, "duracion_max_s": duracion,
-            "idle_s": min(90, max(0, idle)),
+            "idle_s": None if idle is None else min(90, max(0, idle)),
             "repo_dir": repo,
             "spool_dir": env.get("PANEL_SPOOL_DIR") or os.path.join(
                 env.get("RUNNER_TEMP") or tempfile.gettempdir(), "panel-spool")}
