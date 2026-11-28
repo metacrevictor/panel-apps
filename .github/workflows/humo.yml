@@ -1,0 +1,34 @@
+# Workflow de HUMO para metacrevictor/panel-apps (plantilla, F2-C2a).
+# Sirve para comprobar, de punta a punta, que el PC puede lanzar Actions (gh_workflow) y leer el resultado (gh_run_estado).
+# Sin secretos, sin permisos de escritura, sin disparadores automáticos: solo se lanza a mano o desde el panel.
+# Tarda ~1 min y termina bien aunque no haya nada que hacer.
+name: humo
+run-name: humo · ${{ inputs.texto || 'sin texto' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      texto:
+        description: "Texto opcional que se imprime en el registro"
+        required: false
+        default: ""
+        type: string
+
+# Sin permisos por defecto; este trabajo no necesita ninguno.
+permissions: {}
+
+jobs:
+  humo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Imprimir fecha, versiones y texto
+        env:
+          TEXTO: ${{ inputs.texto }}
+        run: |
+          set -euo pipefail
+          echo "fecha UTC: $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          echo "node: $(node --version)"
+          echo "python: $(python3 --version)"
+          echo "texto: ${TEXTO:-(vacío)}"
+          echo "humo OK"
